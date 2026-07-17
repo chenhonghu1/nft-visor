@@ -1782,4 +1782,26 @@ rule = "ip saddr 10.42.0.0/24 masquerade"
             config.err()
         );
     }
+
+    #[test]
+    fn test_trial_110_example_parses() {
+        let toml_str = include_str!("../../nat-trial-110.example.toml");
+        let config = TomlConfig::from_toml_str(toml_str);
+        assert!(
+            config.is_ok(),
+            "trial-110 example failed to parse: {:?}",
+            config.err()
+        );
+    }
+
+    #[test]
+    fn test_full_gateway_example_parses() {
+        let toml_str = include_str!("../../nat-full-gateway.example.toml");
+        let config = TomlConfig::from_toml_str(toml_str);
+        assert!(
+            config.is_ok(),
+            "full-gateway example failed to parse: {:?}",
+            config.err()
+        );
+    }
 }

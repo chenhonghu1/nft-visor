@@ -1,0 +1,65 @@
+# nat-trial-110.example.toml
+# 网关从 107 迁到 106 的【试运行】配置:只配公网 .110 的 1:1 NAT,验证通过后再迁其余四条。
+# 配合 gateway-migration.md 使用。
+#
+# ⚠️ 运行前必须把所有 <WAN_IF> 替换成 106 实际的 WAN 网卡名(`ip link` 查,USB 网卡通常是 enx<MAC>),
+#    否则 nft 会因接口名非法报错。
+#
+# 前提(详见 gateway-migration.md):
+#   - 106 已加第二块网卡做 WAN,接好到公网 /29 的线
+#   - LAN 仍是 enp7s0,并额外接管 10.42.0.1
+#   - 107 已下线(释放 10.42.0.1、公网线已拔)
+
+[filter]
+input = "drop"
+forward = "accept"          # 试运行先放行 forward,NAT 才能转发;稳定后可收紧成 drop + 细化 accept
+
+# ---- input 放行(务必含 SSH/LAN,否则远程锁死)----
+[[rules]]
+type = "accept"
+chain = "input"
+ct_state = ["established", "related"]
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "lo"
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "enp7s0"              # LAN 口,管理流量
+comment = "放行 LAN 管理"
+
+[[rules]]
+type = "accept"
+chain = "input"
+protocol = "tcp"
+dst_port = 22               # 确认 SSH 端口是 22,否则改
+comment = "放行 SSH"
+
+# ---- DNAT:公网 .110 入站 -> 10.42.0.60(PREROUTING + OUTPUT)----
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.110"
+to_ip = "10.42.0.60"
+output = true
+ip_version = "ipv4"
+comment = ".110 -> .60"
+
+# ---- SNAT:.60 出站 -> .110(必须排在 masquerade 之前)----
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.60"
+ip_version = "ipv4"
+target = { to = "210.22.163.110" }
+
+# 其余 LAN 出站兜底(试运行期 57-59 暂走 masquerade;全量迁移后用各自 1:1 替换)
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.0/24"
+ip_version = "ipv4"
+target = { masquerade = true }

@@ -1,0 +1,204 @@
+# nat-full-gateway.example.toml
+# 网关 107 -> 106 的【全量迁移】配置:5 个公网 IP(106-110)的 1:1 NAT + 特殊端口转发,
+# 完整复刻原 107 上的 nftables(table inet filter + table ip nat)。
+# 配合 gateway-migration.md 使用。
+#
+# ⚠️ 运行前必须把所有 <WAN_IF> 替换成 106 实际的 WAN 网卡名(`ip link` 查),否则 nft 报错。
+#
+# 与原 107 配置的差异:
+#   - WAN 接口 enp1s0 -> <WAN_IF>(106 新增网卡)
+#   - LAN 接口 enp103s0f3u1 -> enp7s0(106 原有)
+#   - forward 用 policy accept,等价复刻原"policy drop + 裸 accept"(= 转发全放行);以后可收紧
+#
+# 注意 .106 自映射:106 这台机器本身就是 10.42.0.56(原公网 .106 的 DNAT 目标)。
+#   迁移后若 106 保留 .56,则 .106 -> .56 指向自己(可正常工作);若把 .56 让给别的机器,需同步改下面对应条目。
+
+[filter]
+input = "drop"
+forward = "accept"
+
+# ---- input 放行 ----
+[[rules]]
+type = "accept"
+chain = "input"
+ct_state = ["established", "related"]
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "lo"
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "enp7s0"
+comment = "放行 LAN 管理"
+
+[[rules]]
+type = "accept"
+chain = "input"
+protocol = "tcp"
+dst_port = 22
+comment = "放行 SSH"
+
+# ---- DNAT:端口转发 .109:9999 / :44480 -> 10.42.0.245(保留各自端口)----
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.109"
+dst_port = 9999
+to_ip = "10.42.0.245"
+to_port = 9999
+protocol = "tcp"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.109"
+dst_port = 44480
+to_ip = "10.42.0.245"
+to_port = 44480
+protocol = "tcp"
+ip_version = "ipv4"
+
+# ---- DNAT:1:1(WAN 入 + OUTPUT 链)----
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.106"
+to_ip = "10.42.0.56"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.107"
+to_ip = "10.42.0.57"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.108"
+to_ip = "10.42.0.58"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.109"
+to_ip = "10.42.0.59"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "<WAN_IF>"
+dst_ip = "210.22.163.110"
+to_ip = "10.42.0.60"
+output = true
+ip_version = "ipv4"
+
+# ---- DNAT:1:1(LAN 侧 enp7s0 入,仅 PREROUTING)----
+[[rules]]
+type = "dnat"
+iif = "enp7s0"
+dst_ip = "210.22.163.106"
+to_ip = "10.42.0.56"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp7s0"
+dst_ip = "210.22.163.107"
+to_ip = "10.42.0.57"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp7s0"
+dst_ip = "210.22.163.108"
+to_ip = "10.42.0.58"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp7s0"
+dst_ip = "210.22.163.109"
+to_ip = "10.42.0.59"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp7s0"
+dst_ip = "210.22.163.110"
+to_ip = "10.42.0.60"
+ip_version = "ipv4"
+
+# ---- SNAT:端口转发的回程 -> 10.42.0.1(经 LAN 口)----
+[[rules]]
+type = "snat"
+oif = "enp7s0"
+dst = "10.42.0.245"
+dst_port = [9999, 44480]
+protocol = "tcp"
+ip_version = "ipv4"
+target = { to = "10.42.0.1" }
+
+# ---- SNAT:1:1 出站(经 WAN 口)----
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.56"
+ip_version = "ipv4"
+target = { to = "210.22.163.106" }
+
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.57"
+ip_version = "ipv4"
+target = { to = "210.22.163.107" }
+
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.58"
+ip_version = "ipv4"
+target = { to = "210.22.163.108" }
+
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.59"
+ip_version = "ipv4"
+target = { to = "210.22.163.109" }
+
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.60"
+ip_version = "ipv4"
+target = { to = "210.22.163.110" }
+
+# masquerade + 源地址例外(已配 1:1 的 5 台除外;排在 1:1 之后)
+[[rules]]
+type = "snat"
+oif = "<WAN_IF>"
+src = "10.42.0.0/24"
+src_not = ["10.42.0.56", "10.42.0.57", "10.42.0.58", "10.42.0.59", "10.42.0.60"]
+ip_version = "ipv4"
+target = { masquerade = true }
+
+# 目标在 1:1 集合内、经 LAN 口 -> snat 到网关 .1
+[[rules]]
+type = "snat"
+oif = "enp7s0"
+src = "10.42.0.0/24"
+dst = ["10.42.0.56", "10.42.0.57", "10.42.0.58", "10.42.0.59", "10.42.0.60"]
+ip_version = "ipv4"
+target = { to = "10.42.0.1" }
