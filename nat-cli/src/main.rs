@@ -7,7 +7,7 @@ mod prepare;
 
 use clap::Parser;
 use log::{error, info};
-use nat_common::{Args, logger};
+use nat_common::{Args, FilterPolicy, logger};
 use std::fs::File;
 use std::io::{self, Write};
 use std::process::Command;
@@ -36,8 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn parse_conf(
     args: &Args,
-) -> Result<Vec<config::RuntimeCell>, Box<dyn std::error::Error + Send + Sync>> {
-    let nat_cells = if let Some(compatible_config_file) = &args.compatible_config_file {
+) -> Result<config::ParsedConfig, Box<dyn std::error::Error + Send + Sync>> {
+    let parsed = if let Some(compatible_config_file) = &args.compatible_config_file {
         config::read_config(compatible_config_file).map_err(|e| {
             info!("读取配置文件失败: {e:?}");
             config::example(compatible_config_file);
@@ -54,7 +54,7 @@ fn parse_conf(
     } else {
         return Err("请提供配置文件路径".into());
     };
-    Ok(nat_cells)
+    Ok(parsed)
 }
 
 fn global_prepare() -> Result<(), io::Error> {
@@ -100,8 +100,8 @@ fn global_prepare() -> Result<(), io::Error> {
 fn handle_loop(args: &Args) -> Result<(), io::Error> {
     let mut latest_script = String::new();
     loop {
-        let nat_cells = match parse_conf(args) {
-            Ok(cells) => cells,
+        let parsed = match parse_conf(args) {
+            Ok(p) => p,
             Err(e) => {
                 error!("解析配置文件失败: {e:?}");
                 if cfg!(debug_assertions) {
@@ -112,11 +112,11 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
                 continue;
             }
         };
-        let script = build_new_script(&nat_cells)?;
+        let script = build_new_script(&parsed.cells, &parsed.filter_policy)?;
         prepare::check_and_prepare()?;
         if script != latest_script {
             info!("当前配置: ");
-            for ele in &nat_cells {
+            for ele in &parsed.cells {
                 info!("{ele:?}");
             }
             info!("nftables脚本如下：\n{script}");
@@ -148,39 +148,44 @@ fn handle_loop(args: &Args) -> Result<(), io::Error> {
     }
 }
 
-fn build_new_script(nat_cells: &[config::RuntimeCell]) -> Result<String, io::Error> {
+fn build_new_script(
+    nat_cells: &[config::RuntimeCell],
+    filter_policy: &FilterPolicy,
+) -> Result<String, io::Error> {
+    let input = filter_policy.input;
+    let forward = filter_policy.forward;
     //脚本的前缀 - 创建IPv4和IPv6表
-    let mut script = String::from(
+    let mut script = format!(
         "#!/usr/sbin/nft -f\n\
         \n\
         # IPv4 NAT table\n\
         add table ip self-nat\n\
         delete table ip self-nat\n\
         add table ip self-nat\n\
-        add chain ip self-nat PREROUTING { type nat hook prerouting priority -110 ; }\n\
-        add chain ip self-nat POSTROUTING { type nat hook postrouting priority 110 ; }\n\
+        add chain ip self-nat PREROUTING {{ type nat hook prerouting priority -110 ; }}\n\
+        add chain ip self-nat POSTROUTING {{ type nat hook postrouting priority 110 ; }}\n\
         \n\
         # IPv6 NAT table\n\
         add table ip6 self-nat\n\
         delete table ip6 self-nat\n\
         add table ip6 self-nat\n\
-        add chain ip6 self-nat PREROUTING { type nat hook prerouting priority -110 ; }\n\
-        add chain ip6 self-nat POSTROUTING { type nat hook postrouting priority 110 ; }\n\
+        add chain ip6 self-nat PREROUTING {{ type nat hook prerouting priority -110 ; }}\n\
+        add chain ip6 self-nat POSTROUTING {{ type nat hook postrouting priority 110 ; }}\n\
         \n\
-        # IPv4 Drop table\n\
+        # IPv4 filter table\n\
         add table ip self-filter\n\
         delete table ip self-filter\n\
         add table ip self-filter\n\
-        add chain ip self-filter INPUT { type filter hook input priority filter - 1 ; }\n\
-        add chain ip self-filter FORWARD { type filter hook forward priority filter - 1 ; }\n\
+        add chain ip self-filter INPUT {{ type filter hook input priority filter - 1 ; policy {input} ; }}\n\
+        add chain ip self-filter FORWARD {{ type filter hook forward priority filter - 1 ; policy {forward} ; }}\n\
         \n\
-        # IPv6 Drop table\n\
+        # IPv6 filter table\n\
         add table ip6 self-filter\n\
         delete table ip6 self-filter\n\
         add table ip6 self-filter\n\
-        add chain ip6 self-filter INPUT { type filter hook input priority filter - 1 ; }\n\
-        add chain ip6 self-filter FORWARD { type filter hook forward priority filter - 1 ; }\n\
-        ",
+        add chain ip6 self-filter INPUT {{ type filter hook input priority filter - 1 ; policy {input} ; }}\n\
+        add chain ip6 self-filter FORWARD {{ type filter hook forward priority filter - 1 ; policy {forward} ; }}\n\
+        "
     );
 
     for x in nat_cells.iter() {

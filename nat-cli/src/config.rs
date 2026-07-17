@@ -2,7 +2,9 @@
 use crate::ip;
 use ipnetwork::IpNetwork;
 use log::info;
-use nat_common::{Chain, IpVersion, NftCell, ParseError, Protocol, TomlConfig};
+use nat_common::{
+    Chain, FilterPolicy, IpSpec, IpVersion, NftCell, ParseError, Protocol, SnatTarget, TomlConfig,
+};
 use std::env;
 use std::fmt::Display;
 use std::fs;
@@ -15,6 +17,13 @@ use std::str::FromStr;
 pub enum RuntimeCell {
     Rule(NftCell),
     Comment(String),
+}
+
+/// 解析后的完整配置：规则列表 + self-filter 链默认策略
+#[derive(Debug, Default)]
+pub struct ParsedConfig {
+    pub cells: Vec<RuntimeCell>,
+    pub filter_policy: FilterPolicy,
 }
 
 impl Display for RuntimeCell {
@@ -53,61 +62,381 @@ impl NftCellBuilder for NftCell {
     fn build(&self) -> Result<String, io::Error> {
         match self {
             NftCell::Drop { .. } => build_drop_rule(self),
-            _ => {
-                let (domain, ip_version) = match &self {
-                    NftCell::Single {
-                        domain, ip_version, ..
-                    } => (domain, ip_version),
-                    NftCell::Range {
-                        domain, ip_version, ..
-                    } => (domain, ip_version),
-                    NftCell::Redirect { ip_version, .. } => {
-                        // Redirect doesn't need domain resolution
-                        return build_redirect_rules(self, ip_version);
-                    }
-                    NftCell::Drop { .. } => unreachable!(),
-                };
+            NftCell::Single { .. } | NftCell::Range { .. } => build_forward_rule(self),
+            NftCell::Redirect { ip_version, .. } => build_redirect_rules(self, ip_version),
+            NftCell::Dnat { .. } => build_dnat_rule(self),
+            NftCell::Snat { .. } => build_snat_rule(self),
+            NftCell::Accept { .. } => build_accept_rule(self),
+            NftCell::Raw { .. } => build_raw_rule(self),
+        }
+    }
+}
 
-                // 根据配置的IP版本解析目标IP
-                let dst_ip = ip::remote_ip(domain, ip_version)?;
+/// Single / Range：需要域名解析的转发规则（保留原有逻辑）
+fn build_forward_rule(cell: &NftCell) -> Result<String, io::Error> {
+    let (domain, ip_version) = match cell {
+        NftCell::Single {
+            domain, ip_version, ..
+        } => (domain, ip_version),
+        NftCell::Range {
+            domain, ip_version, ..
+        } => (domain, ip_version),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected Single or Range cell",
+            ));
+        }
+    };
 
-                let mut result = String::new();
+    // 根据配置的IP版本解析目标IP
+    let dst_ip = ip::remote_ip(domain, ip_version)?;
+    let mut result = String::new();
+    let is_ipv6_target = dst_ip.contains(':');
 
-                // 检测实际IP类型并生成相应的规则
-                let is_ipv6_target = dst_ip.contains(':');
-
-                match ip_version {
-                    IpVersion::V4 => {
-                        if is_ipv6_target {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "IPv6 target address resolved but rule is configured for IPv4 only",
-                            ));
-                        }
-                        result += &build_nat_rules(self, &dst_ip, &IpVersion::V4)?;
-                    }
-                    IpVersion::V6 => {
-                        if !is_ipv6_target {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "IPv4 target address resolved but rule is configured for IPv6 only",
-                            ));
-                        }
-                        result += &build_nat_rules(self, &dst_ip, &IpVersion::V6)?;
-                    }
-                    IpVersion::All => {
-                        if is_ipv6_target {
-                            result += &build_nat_rules(self, &dst_ip, &IpVersion::V6)?;
-                        } else {
-                            result += &build_nat_rules(self, &dst_ip, &IpVersion::V4)?;
-                        }
-                    }
-                }
-
-                Ok(result)
+    match ip_version {
+        IpVersion::V4 => {
+            if is_ipv6_target {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPv6 target address resolved but rule is configured for IPv4 only",
+                ));
+            }
+            result += &build_nat_rules(cell, &dst_ip, &IpVersion::V4)?;
+        }
+        IpVersion::V6 => {
+            if !is_ipv6_target {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "IPv4 target address resolved but rule is configured for IPv6 only",
+                ));
+            }
+            result += &build_nat_rules(cell, &dst_ip, &IpVersion::V6)?;
+        }
+        IpVersion::All => {
+            if is_ipv6_target {
+                result += &build_nat_rules(cell, &dst_ip, &IpVersion::V6)?;
+            } else {
+                result += &build_nat_rules(cell, &dst_ip, &IpVersion::V4)?;
             }
         }
     }
+    Ok(result)
+}
+
+// ==================== 新增规则构建 ====================
+
+fn is_ipv6_addr(s: &str) -> bool {
+    s.contains(':')
+}
+
+fn family_str(is_v6: bool) -> &'static str {
+    if is_v6 {
+        "ip6"
+    } else {
+        "ip"
+    }
+}
+
+fn v4_mismatch_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "目标为IPv6但规则限定IPv4",
+    )
+}
+
+fn v6_mismatch_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "目标为IPv4但规则限定IPv6",
+    )
+}
+
+/// 生成 iifname/oifname "x" 片段
+fn iface_token(prefix: &str, name: &str) -> String {
+    format!("{} \"{name}\"", prefix)
+}
+
+fn cidr_is_v6(s: &str) -> Result<bool, io::Error> {
+    match IpNetwork::from_str(s.trim()) {
+        Ok(n) => Ok(n.is_ipv6()),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("无效IP/CIDR: {s}"),
+        )),
+    }
+}
+
+/// DNAT 目标片段：IPv6 带端口需用方括号 [ip]:port
+fn dnat_target(to_ip: &str, to_port: Option<u16>, is_v6: bool) -> String {
+    match to_port {
+        Some(tp) if is_v6 => format!("dnat to [{to_ip}]:{tp}"),
+        Some(tp) => format!("dnat to {to_ip}:{tp}"),
+        None => format!("dnat to {to_ip}"),
+    }
+}
+
+/// 构建 DNAT 规则（PREROUTING，可选 OUTPUT）
+fn build_dnat_rule(cell: &NftCell) -> Result<String, io::Error> {
+    let NftCell::Dnat {
+        iif,
+        dst_ip,
+        dst_port,
+        to_ip,
+        to_port,
+        output,
+        protocol,
+        ip_version,
+        ..
+    } = cell
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected Dnat cell",
+        ));
+    };
+
+    let resolved_dst = ip::remote_ip(dst_ip, ip_version)?;
+    let to_is_v6 = is_ipv6_addr(to_ip);
+    match ip_version {
+        IpVersion::V4 if to_is_v6 => return Err(v4_mismatch_err()),
+        IpVersion::V6 if !to_is_v6 => return Err(v6_mismatch_err()),
+        _ => {}
+    }
+    let family = family_str(to_is_v6);
+    let proto = protocol.nft_proto();
+    let target = dnat_target(to_ip, *to_port, to_is_v6);
+
+    // PREROUTING
+    let mut pre = Vec::new();
+    if let Some(i) = iif {
+        pre.push(iface_token("iifname", i));
+    }
+    pre.push(format!("{family} daddr {resolved_dst}"));
+    if let Some(dp) = dst_port {
+        pre.push(format!("{proto} dport {dp}"));
+    }
+    let mut result = format!(
+        "add rule {family} self-nat PREROUTING ct state new {} counter {target} comment \"{cell}\"\n\n",
+        pre.join(" ")
+    );
+
+    // OUTPUT（本机发起流量，无入接口）
+    if *output {
+        let mut out = Vec::new();
+        out.push(format!("{family} daddr {resolved_dst}"));
+        if let Some(dp) = dst_port {
+            out.push(format!("{proto} dport {dp}"));
+        }
+        result += &format!(
+            "add rule {family} self-nat OUTPUT ct state new {} counter {target} comment \"{cell}\"\n\n",
+            out.join(" ")
+        );
+    }
+    Ok(result)
+}
+
+/// 推断 SNAT 规则的协议族：优先 target.to，其次 src，再次 dst
+fn infer_snat_family(
+    to_ip: Option<&str>,
+    src: Option<&str>,
+    dst: &Option<IpSpec>,
+) -> Result<bool, io::Error> {
+    if let Some(ip) = to_ip {
+        return Ok(is_ipv6_addr(ip));
+    }
+    if let Some(s) = src {
+        return cidr_is_v6(s);
+    }
+    if let Some(IpSpec::Single(s)) = dst {
+        return cidr_is_v6(s);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "SNAT规则无法推断协议族（需要 target.to / src / dst 之一）",
+    ))
+}
+
+/// 构建 SNAT 规则（POSTROUTING）
+fn build_snat_rule(cell: &NftCell) -> Result<String, io::Error> {
+    let NftCell::Snat {
+        oif,
+        src,
+        dst,
+        dst_port,
+        src_not,
+        target,
+        protocol,
+        ip_version,
+        ..
+    } = cell
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected Snat cell",
+        ));
+    };
+
+    let to_ip_opt = match target {
+        SnatTarget::To { to } => Some(to.as_str()),
+        SnatTarget::Masquerade { .. } => None,
+    };
+    let is_v6 = infer_snat_family(to_ip_opt, src.as_deref(), dst)?;
+    match ip_version {
+        IpVersion::V4 if is_v6 => return Err(v4_mismatch_err()),
+        IpVersion::V6 if !is_v6 => return Err(v6_mismatch_err()),
+        _ => {}
+    }
+    let family = family_str(is_v6);
+    let proto = protocol.nft_proto();
+
+    let mut conds = Vec::new();
+    if let Some(o) = oif {
+        conds.push(iface_token("oifname", o));
+    }
+    if let Some(s) = src {
+        conds.push(format!("{family} saddr {s}"));
+    }
+    if let Some(list) = src_not {
+        conds.push(format!("{family} saddr != {{ {} }}", list.join(", ")));
+    }
+    if let Some(d) = dst {
+        conds.push(format!("{family} daddr {d}"));
+    }
+    if let Some(dp) = dst_port {
+        conds.push(format!("{proto} dport {dp}"));
+    }
+
+    let action = match target {
+        SnatTarget::To { to } => {
+            if is_v6 {
+                format!("snat to [{to}]")
+            } else {
+                format!("snat to {to}")
+            }
+        }
+        SnatTarget::Masquerade { .. } => "masquerade".to_string(),
+    };
+
+    Ok(format!(
+        "add rule {family} self-nat POSTROUTING {} counter {action} comment \"{cell}\"\n\n",
+        conds.join(" ")
+    ))
+}
+
+/// 推断过滤规则的协议族集合：有 IP 条件则按其 family；否则按 ip_version（All=双栈）
+fn infer_filter_families(
+    src_ip: Option<&str>,
+    dst_ip: Option<&str>,
+    ip_version: &IpVersion,
+) -> Result<Vec<&'static str>, io::Error> {
+    if let Some(ip) = src_ip.or(dst_ip) {
+        let is_v6 = cidr_is_v6(ip)?;
+        match ip_version {
+            IpVersion::V4 if is_v6 => return Err(v4_mismatch_err()),
+            IpVersion::V6 if !is_v6 => return Err(v6_mismatch_err()),
+            _ => {}
+        }
+        Ok(vec![family_str(is_v6)])
+    } else {
+        match ip_version {
+            IpVersion::V4 => Ok(vec!["ip"]),
+            IpVersion::V6 => Ok(vec!["ip6"]),
+            IpVersion::All => Ok(vec!["ip", "ip6"]),
+        }
+    }
+}
+
+/// 构建 Accept 过滤规则（INPUT / FORWARD）
+fn build_accept_rule(cell: &NftCell) -> Result<String, io::Error> {
+    let NftCell::Accept {
+        chain,
+        iif,
+        oif,
+        ct_state,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        protocol,
+        ip_version,
+        ..
+    } = cell
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected Accept cell",
+        ));
+    };
+
+    let families = infer_filter_families(src_ip.as_deref(), dst_ip.as_deref(), ip_version)?;
+    let chain_name = match chain {
+        Chain::Input => "INPUT",
+        Chain::Forward => "FORWARD",
+    };
+    let proto = protocol.nft_proto();
+
+    let mut result = String::new();
+    for fam in families {
+        let mut conds = Vec::new();
+        if let Some(i) = iif {
+            conds.push(iface_token("iifname", i));
+        }
+        if let Some(o) = oif {
+            conds.push(iface_token("oifname", o));
+        }
+        if let Some(states) = ct_state {
+            conds.push(format!("ct state {}", states.join(",")));
+        }
+        if let Some(ip) = src_ip {
+            conds.push(format!("{fam} saddr {ip}"));
+        }
+        if let Some(ip) = dst_ip {
+            conds.push(format!("{fam} daddr {ip}"));
+        }
+        if *protocol != Protocol::All || src_port.is_some() || dst_port.is_some() {
+            conds.push(proto.to_string());
+        }
+        if let Some(p) = src_port {
+            conds.push(format!("sport {p}"));
+        }
+        if let Some(p) = dst_port {
+            conds.push(format!("dport {p}"));
+        }
+        let body = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", conds.join(" "))
+        };
+        result += &format!(
+            "add rule {fam} self-filter {chain_name} {body}counter accept comment \"{cell}\"\n\n"
+        );
+    }
+    Ok(result)
+}
+
+/// 构建 Raw 原始规则（原样下发）
+fn build_raw_rule(cell: &NftCell) -> Result<String, io::Error> {
+    let NftCell::Raw {
+        table,
+        chain,
+        family,
+        rule,
+        comment,
+    } = cell
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Expected Raw cell",
+        ));
+    };
+    // 不把 rule 原文嵌入 comment（可能含引号），用用户注释或默认
+    let cmt = comment
+        .clone()
+        .unwrap_or_else(|| "raw".to_string());
+    Ok(format!(
+        "add rule {family} {table} {chain} {rule} comment \"{cmt}\"\n\n"
+    ))
 }
 
 impl RuntimeCell {
@@ -335,6 +664,22 @@ fn build_nat_rules(
             io::ErrorKind::InvalidData,
             "Drop cell should be built via build_drop_rule",
         )),
+        NftCell::Dnat { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Dnat cell should be built via build_dnat_rule",
+        )),
+        NftCell::Snat { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Snat cell should be built via build_snat_rule",
+        )),
+        NftCell::Accept { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Accept cell should be built via build_accept_rule",
+        )),
+        NftCell::Raw { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Raw cell should be built via build_raw_rule",
+        )),
     }
 }
 
@@ -442,7 +787,7 @@ pub(crate) fn example(conf: &str) {
     )
 }
 
-pub fn read_config(conf: &str) -> Result<Vec<RuntimeCell>, io::Error> {
+pub fn read_config(conf: &str) -> Result<ParsedConfig, io::Error> {
     let mut cells = vec![];
     let mut contents = fs::read_to_string(conf)?;
     contents = contents.replace("\r\n", "\n");
@@ -452,17 +797,21 @@ pub fn read_config(conf: &str) -> Result<Vec<RuntimeCell>, io::Error> {
             cells.push(cell);
         }
     }
-    Ok(cells)
+    Ok(ParsedConfig {
+        cells,
+        filter_policy: FilterPolicy::default(),
+    })
 }
 
 // 读取TOML配置文件
-pub fn read_toml_config(toml_path: &str) -> Result<Vec<RuntimeCell>, io::Error> {
+pub fn read_toml_config(toml_path: &str) -> Result<ParsedConfig, io::Error> {
     let contents = fs::read_to_string(toml_path)?;
 
     // 使用 nat-common 的解析和验证
     let config = TomlConfig::from_toml_str(&contents)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+    let filter_policy = config.filter;
     let mut cells = Vec::new();
 
     // 处理所有规则（包括NAT和Filter）
@@ -473,6 +822,10 @@ pub fn read_toml_config(toml_path: &str) -> Result<Vec<RuntimeCell>, io::Error> 
             NftCell::Range { comment, .. } => comment.clone(),
             NftCell::Redirect { comment, .. } => comment.clone(),
             NftCell::Drop { comment, .. } => comment.clone(),
+            NftCell::Dnat { comment, .. } => comment.clone(),
+            NftCell::Snat { comment, .. } => comment.clone(),
+            NftCell::Accept { comment, .. } => comment.clone(),
+            NftCell::Raw { comment, .. } => comment.clone(),
         };
 
         if let Some(comment_text) = comment {
@@ -482,7 +835,10 @@ pub fn read_toml_config(toml_path: &str) -> Result<Vec<RuntimeCell>, io::Error> 
         cells.push(RuntimeCell::Rule(rule));
     }
 
-    Ok(cells)
+    Ok(ParsedConfig {
+        cells,
+        filter_policy,
+    })
 }
 
 // TOML配置示例函数
@@ -555,6 +911,7 @@ pub fn toml_example(conf: &str) -> Result<(), io::Error> {
                 comment: Some("阻止SSH端口访问".to_string()),
             },
         ],
+        filter: FilterPolicy::default(),
     };
 
     let toml_str = example_config
@@ -707,5 +1064,149 @@ mod redirect_build_tests {
         assert!(
             result.contains("add rule ip6 self-nat PREROUTING ct state new meta l4proto { tcp, udp } th dport 5000 redirect to :4000")
         );
+    }
+}
+
+#[allow(clippy::unwrap_used)]
+#[cfg(test)]
+mod new_rule_build_tests {
+    use super::*;
+    use nat_common::{PortSpec, RawTable, SnatTarget};
+
+    #[test]
+    fn test_build_dnat_1to1_with_output() {
+        let cell = NftCell::Dnat {
+            iif: Some("enp1s0".to_string()),
+            dst_ip: "210.22.163.106".to_string(),
+            dst_port: None,
+            to_ip: "10.42.0.56".to_string(),
+            to_port: None,
+            output: true,
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        // PREROUTING
+        assert!(r.contains("add rule ip self-nat PREROUTING ct state new iifname \"enp1s0\" ip daddr 210.22.163.106 counter dnat to 10.42.0.56"));
+        // OUTPUT（无 iifname）
+        assert!(r.contains("add rule ip self-nat OUTPUT ct state new ip daddr 210.22.163.106 counter dnat to 10.42.0.56"));
+        assert!(!r.contains("ip6"));
+    }
+
+    #[test]
+    fn test_build_dnat_with_port() {
+        let cell = NftCell::Dnat {
+            iif: Some("enp1s0".to_string()),
+            dst_ip: "210.22.163.109".to_string(),
+            dst_port: Some(PortSpec::Set(vec![9999, 44480])),
+            to_ip: "10.42.0.245".to_string(),
+            to_port: Some(9999),
+            output: false,
+            protocol: Protocol::Tcp,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        assert!(r.contains("tcp dport { 9999, 44480 }"));
+        assert!(r.contains("dnat to 10.42.0.245:9999"));
+        assert!(!r.contains("OUTPUT"));
+    }
+
+    #[test]
+    fn test_build_snat_to_ip() {
+        let cell = NftCell::Snat {
+            oif: Some("enp1s0".to_string()),
+            src: Some("10.42.0.56".to_string()),
+            dst: None,
+            dst_port: None,
+            src_not: None,
+            target: SnatTarget::To {
+                to: "210.22.163.106".to_string(),
+            },
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        assert!(r.contains("add rule ip self-nat POSTROUTING oifname \"enp1s0\" ip saddr 10.42.0.56 counter snat to 210.22.163.106"));
+    }
+
+    #[test]
+    fn test_build_snat_masquerade_with_exceptions() {
+        let cell = NftCell::Snat {
+            oif: Some("enp1s0".to_string()),
+            src: Some("10.42.0.0/24".to_string()),
+            dst: None,
+            dst_port: None,
+            src_not: Some(vec![
+                "10.42.0.56".to_string(),
+                "10.42.0.57".to_string(),
+            ]),
+            target: SnatTarget::Masquerade {
+                masquerade: true,
+            },
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        assert!(r.contains("ip saddr 10.42.0.0/24"));
+        assert!(r.contains("ip saddr != { 10.42.0.56, 10.42.0.57 }"));
+        assert!(r.contains("counter masquerade"));
+    }
+
+    #[test]
+    fn test_build_accept_interface_pair_with_state() {
+        let cell = NftCell::Accept {
+            chain: Chain::Forward,
+            iif: Some("enp103s0f3u1".to_string()),
+            oif: Some("enp1s0".to_string()),
+            ct_state: Some(vec!["established".to_string(), "related".to_string()]),
+            src_ip: None,
+            dst_ip: None,
+            src_port: None,
+            dst_port: None,
+            protocol: Protocol::All,
+            ip_version: IpVersion::All,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        // 无 IP 条件 + All => 同时生成 v4 和 v6
+        assert!(r.contains("add rule ip self-filter FORWARD iifname \"enp103s0f3u1\" oifname \"enp1s0\" ct state established,related counter accept"));
+        assert!(r.contains("add rule ip6 self-filter FORWARD iifname \"enp103s0f3u1\" oifname \"enp1s0\" ct state established,related counter accept"));
+    }
+
+    #[test]
+    fn test_build_accept_bare() {
+        let cell = NftCell::Accept {
+            chain: Chain::Forward,
+            iif: None,
+            oif: None,
+            ct_state: None,
+            src_ip: None,
+            dst_ip: None,
+            src_port: None,
+            dst_port: None,
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        // 裸 accept
+        assert!(r.contains("add rule ip self-filter FORWARD counter accept"));
+    }
+
+    #[test]
+    fn test_build_raw() {
+        let cell = NftCell::Raw {
+            table: RawTable::Nat,
+            chain: "prerouting".to_string(),
+            family: "ip".to_string(),
+            rule: "ip saddr 10.42.0.0/24 masquerade".to_string(),
+            comment: None,
+        };
+        let r = cell.build().unwrap();
+        assert!(r.contains("add rule ip self-nat prerouting ip saddr 10.42.0.0/24 masquerade comment \"raw\""));
     }
 }

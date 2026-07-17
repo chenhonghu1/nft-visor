@@ -223,11 +223,149 @@ impl<'de> Deserialize<'de> for Protocol {
     }
 }
 
-// TOML配置结构定义
+// ============ 过滤链默认策略 ============
+/// 过滤链（INPUT/FORWARD）的默认策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    #[default]
+    Accept,
+    Drop,
+}
+
+impl Display for Policy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Policy::Accept => write!(f, "accept"),
+            Policy::Drop => write!(f, "drop"),
+        }
+    }
+}
+
+/// self-filter 表中 INPUT/FORWARD 链的默认策略
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FilterPolicy {
+    /// INPUT 链默认策略
+    #[serde(default)]
+    pub input: Policy,
+    /// FORWARD 链默认策略
+    #[serde(default)]
+    pub forward: Policy,
+}
+
+// ============ 端口 / IP 规格（支持单值、范围、集合） ============
+/// 端口规格：单值 / 范围字符串("1000-2000") / 集合
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PortSpec {
+    /// 单端口，如 `9999`
+    Single(u16),
+    /// 端口集合，如 `[9999, 44480]`
+    Set(Vec<u16>),
+    /// 端口范围字符串，如 `"1000-2000"`
+    Range(String),
+}
+
+impl Display for PortSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PortSpec::Single(p) => write!(f, "{p}"),
+            PortSpec::Range(r) => write!(f, "{r}"),
+            PortSpec::Set(ports) => {
+                write!(f, "{{ ")?;
+                for (i, p) in ports.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, " }}")
+            }
+        }
+    }
+}
+
+/// IP/CIDR 规格：单值或集合
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IpSpec {
+    /// 单个 IP 或 CIDR
+    Single(String),
+    /// IP/CIDR 集合
+    Set(Vec<String>),
+}
+
+impl Display for IpSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            IpSpec::Single(s) => write!(f, "{s}"),
+            IpSpec::Set(items) => {
+                write!(f, "{{ ")?;
+                for (i, s) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{s}")?;
+                }
+                write!(f, " }}")
+            }
+        }
+    }
+}
+
+/// SNAT 目标
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SnatTarget {
+    /// `snat to <ip>`
+    To {
+        /// SNAT 目标 IP
+        to: String,
+    },
+    /// `masquerade`
+    Masquerade {
+        /// 必须为 true
+        masquerade: bool,
+    },
+}
+
+impl Display for SnatTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnatTarget::To { to } => write!(f, "snat to {to}"),
+            SnatTarget::Masquerade { .. } => write!(f, "masquerade"),
+        }
+    }
+}
+
+/// Raw 规则所属的表
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RawTable {
+    /// self-filter 表
+    Filter,
+    /// self-nat 表
+    Nat,
+}
+
+impl Display for RawTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RawTable::Filter => write!(f, "self-filter"),
+            RawTable::Nat => write!(f, "self-nat"),
+        }
+    }
+}
+
+// TOML配置结构定义
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TomlConfig {
+    /// 转发/过滤规则列表
     #[serde(default)]
     pub rules: Vec<NftCell>,
+    /// self-filter 链的默认策略
+    #[serde(default)]
+    pub filter: FilterPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +434,104 @@ pub enum NftCell {
         dst_port_end: Option<u16>,
         #[serde(default)]
         protocol: Protocol,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    /// 目的地址转换（DNAT）—— 仅作用于 PREROUTING（可选 OUTPUT），不自动添加 SNAT
+    #[serde(rename = "dnat")]
+    Dnat {
+        /// 入接口名（iifname），None 表示不限
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iif: Option<String>,
+        /// 匹配的目标地址（IP 或域名）
+        #[serde(rename = "dst_ip")]
+        dst_ip: String,
+        /// 匹配的目标端口（单值/范围/集合），None 表示不限端口
+        #[serde(rename = "dst_port", default, skip_serializing_if = "Option::is_none")]
+        dst_port: Option<PortSpec>,
+        /// DNAT 目标 IP
+        #[serde(rename = "to_ip")]
+        to_ip: String,
+        /// DNAT 目标端口
+        #[serde(rename = "to_port", default, skip_serializing_if = "Option::is_none")]
+        to_port: Option<u16>,
+        /// 是否同时在 OUTPUT 链添加（本机发起的流量）
+        #[serde(default)]
+        output: bool,
+        #[serde(default)]
+        protocol: Protocol,
+        #[serde(default)]
+        ip_version: IpVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    /// 源地址转换（SNAT）—— 仅作用于 POSTROUTING
+    #[serde(rename = "snat")]
+    Snat {
+        /// 出接口名（oifname）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oif: Option<String>,
+        /// 源地址匹配（IP/CIDR）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src: Option<String>,
+        /// 目标地址匹配（IP/CIDR 或集合）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst: Option<IpSpec>,
+        /// 目标端口匹配
+        #[serde(rename = "dst_port", default, skip_serializing_if = "Option::is_none")]
+        dst_port: Option<PortSpec>,
+        /// 源地址例外集合（ip saddr != { ... }）
+        #[serde(rename = "src_not", default, skip_serializing_if = "Option::is_none")]
+        src_not: Option<Vec<String>>,
+        /// SNAT 目标
+        target: SnatTarget,
+        #[serde(default)]
+        protocol: Protocol,
+        #[serde(default)]
+        ip_version: IpVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    /// 过滤放行（ACCEPT）—— 作用于 self-filter 的 INPUT/FORWARD 链
+    #[serde(rename = "accept")]
+    Accept {
+        /// 链类型
+        chain: Chain,
+        /// 入接口名（iifname，"lo" 同样使用 iifname）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iif: Option<String>,
+        /// 出接口名（oifname）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oif: Option<String>,
+        /// 连接状态匹配，如 ["established", "related"]
+        #[serde(rename = "ct_state", default, skip_serializing_if = "Option::is_none")]
+        ct_state: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst_ip: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        src_port: Option<PortSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dst_port: Option<PortSpec>,
+        #[serde(default)]
+        protocol: Protocol,
+        #[serde(default)]
+        ip_version: IpVersion,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+    },
+    /// 原始规则（逃生舱）—— 原样下发到 self-nat / self-filter 表
+    #[serde(rename = "raw")]
+    Raw {
+        /// 所属表
+        table: RawTable,
+        /// 链名（如 "prerouting"、"input"）
+        chain: String,
+        /// 协议族："ip" 或 "ip6"
+        family: String,
+        /// 规则体原文（不含 `add rule ...` 前缀）
+        rule: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         comment: Option<String>,
     },
@@ -376,6 +612,56 @@ impl Display for NftCell {
                 parts.push(format!("{}", protocol));
 
                 write!(f, "{}", parts.join(","))
+            }
+            NftCell::Dnat {
+                iif,
+                dst_ip,
+                dst_port,
+                to_ip,
+                to_port,
+                output,
+                ..
+            } => {
+                let iif_s = iif.as_deref().map(|i| format!("{i} ")).unwrap_or_default();
+                let dp = dst_port.as_ref().map(|p| format!(":{p}")).unwrap_or_default();
+                let tp = to_port.map(|p| format!(":{p}")).unwrap_or_default();
+                let out = if *output { " (output)" } else { "" };
+                write!(f, "DNAT {iif_s}{dst_ip}{dp} -> {to_ip}{tp}{out}")
+            }
+            NftCell::Snat {
+                oif,
+                src,
+                dst,
+                target,
+                ..
+            } => {
+                let oif_s = oif.as_deref().map(|o| format!("{o} ")).unwrap_or_default();
+                let src_s = src.as_deref().map(|s| format!("src {s} ")).unwrap_or_default();
+                let dst_s = dst.as_ref().map(|d| format!("dst {d} ")).unwrap_or_default();
+                write!(f, "SNAT {oif_s}{src_s}{dst_s}-> {target}")
+            }
+            NftCell::Accept {
+                chain,
+                iif,
+                oif,
+                ct_state,
+                dst_port,
+                ..
+            } => {
+                let iif_s = iif.as_deref().map(|i| format!("{i} ")).unwrap_or_default();
+                let oif_s = oif.as_deref().map(|o| format!("{o} ")).unwrap_or_default();
+                let st = ct_state.as_ref().map(|s| s.join(",")).unwrap_or_default();
+                let dp = dst_port.as_ref().map(|p| format!(":{p}")).unwrap_or_default();
+                write!(f, "ACCEPT {chain} {iif_s}{oif_s}{st}{dp}")
+            }
+            NftCell::Raw {
+                table,
+                chain,
+                family,
+                rule,
+                ..
+            } => {
+                write!(f, "RAW {family} {table} {chain}: {rule}")
             }
         }
     }
@@ -722,6 +1008,119 @@ impl NftCell {
                     validate_ip_address(ip, "目标IP")?;
                 }
             }
+            NftCell::Dnat {
+                dst_ip,
+                dst_port,
+                to_ip,
+                to_port,
+                ..
+            } => {
+                if dst_ip.trim().is_empty() {
+                    return Err("目标地址不能为空".to_string());
+                }
+                if to_ip.trim().is_empty() {
+                    return Err("DNAT目标IP不能为空".to_string());
+                }
+                // to_ip 必须是合法 IP（不能是域名）
+                validate_ip_address(to_ip, "DNAT目标IP")?;
+                if let Some(p) = dst_port {
+                    validate_port_spec(p)?;
+                }
+                if let Some(p) = to_port {
+                    validate_port(*p)?;
+                }
+            }
+            NftCell::Snat {
+                src,
+                dst,
+                dst_port,
+                src_not,
+                target,
+                ..
+            } => {
+                if let Some(s) = src {
+                    if s.trim().is_empty() {
+                        return Err("源地址不能为空".to_string());
+                    }
+                    validate_ip_address(s, "源地址")?;
+                }
+                if let Some(d) = dst {
+                    validate_ip_spec(d, "目标地址")?;
+                }
+                if let Some(p) = dst_port {
+                    validate_port_spec(p)?;
+                }
+                if let Some(list) = src_not {
+                    for ip in list {
+                        validate_ip_address(ip, "源地址例外")?;
+                    }
+                }
+                match target {
+                    SnatTarget::To { to } => {
+                        if to.trim().is_empty() {
+                            return Err("SNAT目标IP不能为空".to_string());
+                        }
+                        validate_ip_address(to, "SNAT目标IP")?;
+                    }
+                    SnatTarget::Masquerade { masquerade: _ } => {}
+                }
+            }
+            NftCell::Accept {
+                iif,
+                oif,
+                ct_state,
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                ..
+            } => {
+                if let Some(p) = src_port {
+                    validate_port_spec(p)?;
+                }
+                if let Some(p) = dst_port {
+                    validate_port_spec(p)?;
+                }
+                if let Some(ip) = src_ip {
+                    validate_ip_address(ip, "源IP")?;
+                }
+                if let Some(ip) = dst_ip {
+                    validate_ip_address(ip, "目标IP")?;
+                }
+                if let Some(name) = iif
+                    && name.trim().is_empty()
+                {
+                    return Err("入接口名不能为空".to_string());
+                }
+                if let Some(name) = oif
+                    && name.trim().is_empty()
+                {
+                    return Err("出接口名不能为空".to_string());
+                }
+                if let Some(states) = ct_state
+                    && states.is_empty()
+                {
+                    return Err("ct_state不能为空".to_string());
+                }
+            }
+            NftCell::Raw {
+                chain, family, rule, ..
+            } => {
+                if chain.trim().is_empty() {
+                    return Err("链名不能为空".to_string());
+                }
+                if rule.trim().is_empty() {
+                    return Err("规则体不能为空".to_string());
+                }
+                match family.to_lowercase().as_str() {
+                    "ip" | "ip6" => {}
+                    _ => {
+                        return Err(format!(
+                            "Raw规则family只支持 ip/ip6，当前为 {family}"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -741,6 +1140,60 @@ fn validate_ip_address(ip: &str, field_name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{}地址 '{}' 格式无效", field_name, ip))
+    }
+}
+
+/// 验证端口规格（单值/范围/集合）
+fn validate_port_spec(p: &PortSpec) -> Result<(), String> {
+    match p {
+        PortSpec::Single(port) => validate_port(*port),
+        PortSpec::Set(ports) => {
+            for port in ports {
+                validate_port(*port)?;
+            }
+            Ok(())
+        }
+        PortSpec::Range(r) => {
+            let parts: Vec<&str> = r.split('-').collect();
+            if parts.len() != 2 {
+                return Err(format!("端口范围格式无效: {r}，应为 start-end"));
+            }
+            let start = parts[0]
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| format!("端口范围起始无效: {e}"))?;
+            let end = parts[1]
+                .trim()
+                .parse::<u16>()
+                .map_err(|e| format!("端口范围结束无效: {e}"))?;
+            validate_port(start)?;
+            validate_port(end)?;
+            if start >= end {
+                return Err(format!("端口范围起始 {start} 必须小于结束 {end}"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 验证 IP/CIDR 规格（单值或集合）
+fn validate_ip_spec(spec: &IpSpec, field: &str) -> Result<(), String> {
+    match spec {
+        IpSpec::Single(s) => {
+            if s.trim().is_empty() {
+                return Err(format!("{field}不能为空"));
+            }
+            validate_ip_address(s, field)
+        }
+        IpSpec::Set(items) => {
+            if items.is_empty() {
+                return Err(format!("{field}集合不能为空"));
+            }
+            for ip in items {
+                validate_ip_address(ip, field)?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1144,5 +1597,189 @@ ip_version = "all"
             comment: None,
         };
         assert!(rule.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dnat_validate_ok() {
+        let rule = NftCell::Dnat {
+            iif: Some("enp1s0".to_string()),
+            dst_ip: "210.22.163.106".to_string(),
+            dst_port: None,
+            to_ip: "10.42.0.56".to_string(),
+            to_port: None,
+            output: true,
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        assert!(rule.validate().is_ok());
+    }
+
+    #[test]
+    fn test_dnat_validate_bad_to_ip() {
+        let rule = NftCell::Dnat {
+            iif: None,
+            dst_ip: "210.22.163.106".to_string(),
+            dst_port: Some(PortSpec::Set(vec![9999, 44480])),
+            to_ip: "not-an-ip".to_string(),
+            to_port: Some(9999),
+            output: false,
+            protocol: Protocol::Tcp,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        assert!(rule.validate().is_err());
+    }
+
+    #[test]
+    fn test_port_spec_range_validate() {
+        assert!(validate_port_spec(&PortSpec::Range("1000-2000".to_string())).is_ok());
+        assert!(validate_port_spec(&PortSpec::Range("2000".to_string())).is_err());
+        assert!(validate_port_spec(&PortSpec::Range("2000-1000".to_string())).is_err());
+        assert!(validate_port_spec(&PortSpec::Set(vec![9999, 44480])).is_ok());
+        assert!(validate_port_spec(&PortSpec::Single(0)).is_err());
+    }
+
+    #[test]
+    fn test_snat_validate_ok() {
+        let rule = NftCell::Snat {
+            oif: Some("enp1s0".to_string()),
+            src: Some("10.42.0.0/24".to_string()),
+            dst: None,
+            dst_port: None,
+            src_not: Some(vec![
+                "10.42.0.56".to_string(),
+                "10.42.0.57".to_string(),
+            ]),
+            target: SnatTarget::Masquerade {
+                masquerade: true,
+            },
+            protocol: Protocol::All,
+            ip_version: IpVersion::V4,
+            comment: None,
+        };
+        assert!(rule.validate().is_ok());
+    }
+
+    #[test]
+    fn test_raw_family_validate() {
+        let ok = NftCell::Raw {
+            table: RawTable::Nat,
+            chain: "prerouting".to_string(),
+            family: "ip".to_string(),
+            rule: "ip daddr 1.2.3.4 dnat to 10.0.0.1".to_string(),
+            comment: None,
+        };
+        assert!(ok.validate().is_ok());
+
+        let bad = NftCell::Raw {
+            table: RawTable::Filter,
+            chain: "input".to_string(),
+            family: "inet".to_string(),
+            rule: "accept".to_string(),
+            comment: None,
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn test_toml_parse_advanced() {
+        // 覆盖进阶变体在 TOML 文本中的反序列化：端口集合、IP 集合、src_not、内联 target 表
+        let toml_str = r#"
+[filter]
+input = "drop"
+forward = "drop"
+
+[[rules]]
+type = "accept"
+chain = "input"
+ct_state = ["established", "related"]
+
+[[rules]]
+type = "accept"
+chain = "forward"
+iif = "enp103s0f3u1"
+oif = "enp1s0"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.109"
+dst_port = [9999, 44480]
+to_ip = "10.42.0.245"
+to_port = 9999
+protocol = "tcp"
+ip_version = "ipv4"
+output = true
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.106"
+to_ip = "10.42.0.56"
+ip_version = "ipv4"
+
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.0/24"
+src_not = ["10.42.0.56", "10.42.0.57"]
+ip_version = "ipv4"
+target = { masquerade = true }
+
+[[rules]]
+type = "snat"
+oif = "enp103s0f3u1"
+src = "10.42.0.0/24"
+dst = ["10.42.0.56", "10.42.0.57"]
+ip_version = "ipv4"
+target = { to = "10.42.0.1" }
+
+[[rules]]
+type = "raw"
+table = "nat"
+chain = "prerouting"
+family = "ip"
+rule = "ip saddr 10.42.0.0/24 masquerade"
+"#;
+        let config = TomlConfig::from_toml_str(toml_str);
+        assert!(config.is_ok(), "parse failed: {:?}", config.err());
+        let config = config.unwrap();
+        assert_eq!(config.filter.input, Policy::Drop);
+        assert_eq!(config.filter.forward, Policy::Drop);
+        assert_eq!(config.rules.len(), 7);
+
+        // dnat 端口集合 + output
+        assert!(matches!(
+            &config.rules[2],
+            NftCell::Dnat { output: true, dst_port: Some(PortSpec::Set(_)), to_port: Some(9999), .. }
+        ));
+        // snat masquerade + src_not
+        assert!(matches!(
+            &config.rules[4],
+            NftCell::Snat { src_not: Some(_), target: SnatTarget::Masquerade { .. }, .. }
+        ));
+        // snat to + dst 集合
+        assert!(matches!(
+            &config.rules[5],
+            NftCell::Snat { dst: Some(IpSpec::Set(_)), target: SnatTarget::To { .. }, .. }
+        ));
+
+        // 回环序列化后仍可解析
+        let reserialized = config.to_toml_string();
+        assert!(reserialized.is_ok(), "serialize failed: {:?}", reserialized.err());
+        assert!(TomlConfig::from_toml_str(&reserialized.unwrap()).is_ok());
+    }
+
+    #[test]
+    fn test_router_example_parses() {
+        // 守卫：仓库根的 nat-router.example.toml 必须始终可解析+校验通过
+        let toml_str = include_str!("../../nat-router.example.toml");
+        let config = TomlConfig::from_toml_str(toml_str);
+        assert!(
+            config.is_ok(),
+            "router example failed to parse: {:?}",
+            config.err()
+        );
     }
 }

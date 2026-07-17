@@ -1,0 +1,242 @@
+# nat-router.example.toml
+# 进阶（路由器/网关）配置示例 —— 由 Dnat / Snat / Accept / Raw 四类变体表达。
+# 从一份手写 nftables（table inet filter + table ip nat）完整迁移而来，可直接 `nat --toml <本文件>` 运行。
+# DNAT 与 SNAT 在此模型中解耦：需要双向 NAT 时分别声明 [[rules]]。
+#
+# 与原 nftables 的差异：
+#   1. 原 forward 链顶部有一条裸 `accept`（放行全部，使 policy drop 失效）。下方已注释保留，
+#      默认启用"细化放行"语义；取消注释即恢复原"forward 全放行"行为。
+#   2. 运行时 counter（packets/bytes）不迁移（无配置意义）。
+#   3. 原 `iif "lo"` 迁移为 `iifname "lo"`（等价且更可移植）。
+#   4. 原表为 inet；本工具管理 ip/ip6 两族表，Accept 无 IP 条件且 ip_version="all" 时会同时生成 v4/v6 规则，等价于 inet。
+
+# ============ base chain 默认策略（复刻原 policy drop） ============
+[filter]
+input = "drop"
+forward = "drop"
+
+# ============ INPUT 链放行 ============
+[[rules]]
+type = "accept"
+chain = "input"
+ct_state = ["established", "related"]
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "lo"
+
+[[rules]]
+type = "accept"
+chain = "input"
+iif = "enp103s0f3u1"
+
+[[rules]]
+type = "accept"
+chain = "input"
+protocol = "tcp"
+dst_port = 22
+comment = "放行 SSH"
+
+# ============ FORWARD 链放行 ============
+# 若要恢复原"forward 全放行"行为，取消下面这条裸 accept 的注释（会使其余 forward 规则失效）：
+# [[rules]]
+# type = "accept"
+# chain = "forward"
+
+[[rules]]
+type = "accept"
+chain = "forward"
+ct_state = ["established", "related"]
+
+[[rules]]
+type = "accept"
+chain = "forward"
+iif = "enp103s0f3u1"
+oif = "enp1s0"
+
+[[rules]]
+type = "accept"
+chain = "forward"
+iif = "enp1s0"
+oif = "enp103s0f3u1"
+
+[[rules]]
+type = "accept"
+chain = "forward"
+iif = "enp103s0f3u1"
+oif = "enp1s0"
+ct_state = ["established", "related"]
+
+# ============ DNAT：端口转发（PREROUTING，保留原端口） ============
+# enp1s0 入，210.22.163.109:9999 / :44480 → 10.42.0.245（各自保留端口）
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.109"
+dst_port = 9999
+to_ip = "10.42.0.245"
+to_port = 9999
+protocol = "tcp"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.109"
+dst_port = 44480
+to_ip = "10.42.0.245"
+to_port = 44480
+protocol = "tcp"
+ip_version = "ipv4"
+
+# ============ DNAT：1:1（enp1s0 入，output=true 同时挂 OUTPUT 链） ============
+# 覆盖原 prerouting(enp1s0) + output 两条链的 106~110
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.106"
+to_ip = "10.42.0.56"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.107"
+to_ip = "10.42.0.57"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.108"
+to_ip = "10.42.0.58"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.109"
+to_ip = "10.42.0.59"
+output = true
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp1s0"
+dst_ip = "210.22.163.110"
+to_ip = "10.42.0.60"
+output = true
+ip_version = "ipv4"
+
+# ============ DNAT：1:1（enp103s0f3u1 入，仅 PREROUTING） ============
+[[rules]]
+type = "dnat"
+iif = "enp103s0f3u1"
+dst_ip = "210.22.163.106"
+to_ip = "10.42.0.56"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp103s0f3u1"
+dst_ip = "210.22.163.107"
+to_ip = "10.42.0.57"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp103s0f3u1"
+dst_ip = "210.22.163.108"
+to_ip = "10.42.0.58"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp103s0f3u1"
+dst_ip = "210.22.163.109"
+to_ip = "10.42.0.59"
+ip_version = "ipv4"
+
+[[rules]]
+type = "dnat"
+iif = "enp103s0f3u1"
+dst_ip = "210.22.163.110"
+to_ip = "10.42.0.60"
+ip_version = "ipv4"
+
+# ============ SNAT：端口集合 snat 到固定 IP（POSTROUTING） ============
+[[rules]]
+type = "snat"
+oif = "enp103s0f3u1"
+dst = "10.42.0.245"
+dst_port = [9999, 44480]
+protocol = "tcp"
+ip_version = "ipv4"
+target = { to = "10.42.0.1" }
+
+# ============ SNAT：1:1 源地址转换（oifname enp1s0） ============
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.56"
+ip_version = "ipv4"
+target = { to = "210.22.163.106" }
+
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.57"
+ip_version = "ipv4"
+target = { to = "210.22.163.107" }
+
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.58"
+ip_version = "ipv4"
+target = { to = "210.22.163.108" }
+
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.59"
+ip_version = "ipv4"
+target = { to = "210.22.163.109" }
+
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.60"
+ip_version = "ipv4"
+target = { to = "210.22.163.110" }
+
+# masquerade + 源地址例外集合（ip saddr != { ... }）
+[[rules]]
+type = "snat"
+oif = "enp1s0"
+src = "10.42.0.0/24"
+src_not = ["10.42.0.56", "10.42.0.57", "10.42.0.58", "10.42.0.59", "10.42.0.60"]
+ip_version = "ipv4"
+target = { masquerade = true }
+
+# 目标在集合内时，snat 到网关 IP
+[[rules]]
+type = "snat"
+oif = "enp103s0f3u1"
+src = "10.42.0.0/24"
+dst = ["10.42.0.56", "10.42.0.57", "10.42.0.58", "10.42.0.59", "10.42.0.60"]
+ip_version = "ipv4"
+target = { to = "10.42.0.1" }
+
+# ============ Raw（逃生舱：上面结构覆盖不到的，原样下发） ============
+# family 只能是 "ip" / "ip6"；table 为 "filter"(self-filter) 或 "nat"(self-nat)。
+# [[rules]]
+# type = "raw"
+# table = "nat"
+# chain = "prerouting"
+# family = "ip"
+# rule = "ip saddr 10.42.0.0/24 masquerade"
