@@ -60,13 +60,13 @@ systemctl disable --now iptables
 ### 方法一：TOML 配置文件版本（推荐）
 
 ```bash
-bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-rust/releases/download/v2.0.0/setup.sh) toml
+bash <(curl -sSLf https://ghproxy.net/https://github.com/chenhonghu1/nft-visor/releases/download/v2.0.0/setup.sh) toml
 ```
 
 ### 方法二：传统配置文件版本
 
 ```bash
-bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-rust/releases/download/v2.0.0/setup.sh) legacy
+bash <(curl -sSLf https://ghproxy.net/https://github.com/chenhonghu1/nft-visor/releases/download/v2.0.0/setup.sh) legacy
 ```
 
 ## 🆕 WebUI 管理界面
@@ -83,7 +83,7 @@ bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-r
 ### 安装管理界面 WebUI
 
 ```bash
-bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-rust/releases/download/v2.0.0/setup-console.sh) # --host 0.0.0.0 -p 5533 -k /root/.acme.sh/arloor.dev/arloor.dev.key -c /root/.acme.sh/arloor.dev/fullchain.cer
+bash <(curl -sSLf https://ghproxy.net/https://github.com/chenhonghu1/nft-visor/releases/download/v2.0.0/setup-console.sh) # --host 0.0.0.0 -p 5533 -k /root/.acme.sh/arloor.dev/arloor.dev.key -c /root/.acme.sh/arloor.dev/fullchain.cer
 ```
 
 1. 安装过程会交互式提示输入用户名和密码。密码会保存在 systemd 文件中，注意安全。
@@ -101,7 +101,7 @@ bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-r
 ### 升级 WebUI
 
 ```bash
-bash <(curl -sSLf https://us.arloor.dev/https://github.com/arloor/nftables-nat-rust/releases/download/v2.0.0/setup-console-assets.sh)
+bash <(curl -sSLf https://ghproxy.net/https://github.com/chenhonghu1/nft-visor/releases/download/v2.0.0/setup-console-assets.sh)
 systemctl restart nat-console
 ```
 
@@ -442,8 +442,8 @@ curl http://localhost:8000      # ❌ 不会重定向，直接访问 8000
 
 ## 🔗 相关链接
 
-- **项目地址**：https://github.com/arloor/nftables-nat-rust
-- **问题反馈**：https://github.com/arloor/nftables-nat-rust/issues
+- **项目地址**：https://github.com/chenhonghu1/nft-visor
+- **问题反馈**：https://github.com/chenhonghu1/nft-visor/issues
 - **前代项目**：[arloor/iptablesUtils](https://github.com/arloor/iptablesUtils)（不兼容）
 
 ---

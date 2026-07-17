@@ -1,6 +1,6 @@
 # 下载 nat-console
 echo "下载 nat-console..."
-DOWNLOAD_URL="https://us.arloor.dev/https://github.com/arloor/nftables-nat-rust/releases/download/v2.0.0/nat-console"
+DOWNLOAD_URL="https://ghproxy.net/https://github.com/chenhonghu1/nft-visor/releases/download/v2.0.0/nat-console"
 TMP_FILE="/tmp/nat-console"
 INSTALL_PATH="/usr/local/bin/nat-console"
 
